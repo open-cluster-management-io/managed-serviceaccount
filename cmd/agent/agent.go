@@ -212,7 +212,7 @@ func (o *AgentOptions) Run() error {
 	}
 
 	if err = (&controller.TokenReconciler{
-		Cache:             mgr.GetCache(),
+		HubReader:         mgr.GetAPIReader(),
 		HubClient:         mgr.GetClient(),
 		HubNativeClient:   hubNativeClient,
 		SpokeNamespace:    spokeNamespace,
