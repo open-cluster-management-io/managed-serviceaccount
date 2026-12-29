@@ -12,11 +12,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	authv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/authentication/serviceaccount"
 	fakekube "k8s.io/client-go/kubernetes/fake"
@@ -24,9 +22,9 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	authv1beta1 "open-cluster-management.io/managed-serviceaccount/apis/authentication/v1beta1"
@@ -339,11 +337,15 @@ func TestReconcile(t *testing.T) {
 
 			hubClient := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(objects...).
 				WithStatusSubresource(objects...).Build()
+			if c.getError != nil {
+				hubClient = interceptor.NewClient(hubClient, interceptor.Funcs{
+					Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+						return c.getError
+					},
+				})
+			}
 			reconciler := TokenReconciler{
-				Cache: &fakeCache{
-					msa:      c.msa,
-					getError: c.getError,
-				},
+				HubReader:         hubClient,
 				SpokeNativeClient: fakeKubeClient,
 				HubClient:         hubClient,
 				SpokeClientConfig: &rest.Config{
@@ -370,66 +372,57 @@ func TestReconcile(t *testing.T) {
 	}
 }
 
-type fakeCache struct {
-	msa      *authv1beta1.ManagedServiceAccount
-	getError error
-}
+func TestReconcileBeforeHubCacheSync(t *testing.T) {
+	ctx := t.Context()
+	msa := newManagedServiceAccount("cluster1", "msa1").withRotationValidity(time.Hour).build()
+	request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(msa)}
+	scheme := runtime.NewScheme()
+	assert.NoError(t, authv1beta1.AddToScheme(scheme))
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	hub := fake.NewClientBuilder().WithScheme(scheme).WithObjects(msa).WithStatusSubresource(msa).Build()
 
-func (f fakeCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	if f.getError != nil {
-		return f.getError
+	// Keep cached reads frozen before the Secret creation and status update while writes reach the hub.
+	stale := fake.NewClientBuilder().WithScheme(scheme).WithObjects(msa.DeepCopy()).Build()
+	cachedClient := interceptor.NewClient(hub, interceptor.Funcs{
+		Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			return stale.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	spoke := fakekube.NewSimpleClientset()
+	token := newFakeToken(msa.Namespace, msa.Name)
+	tokenRequests := 0
+	spoke.PrependReactor("create", "serviceaccounts/token", func(clienttesting.Action) (bool, runtime.Object, error) {
+		tokenRequests++
+		return true, &authv1.TokenRequest{Status: authv1.TokenRequestStatus{
+			Token:               token,
+			ExpirationTimestamp: metav1.NewTime(time.Now().Add(time.Hour)),
+		}}, nil
+	})
+	spoke.PrependReactor("create", "tokenreviews", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, &authv1.TokenReview{Status: authv1.TokenReviewStatus{Authenticated: true}}, nil
+	})
+	reconciler := TokenReconciler{
+		HubReader:         hub,
+		HubClient:         cachedClient,
+		SpokeNativeClient: spoke,
+		SpokeNamespace:    msa.Namespace,
+		SpokeClientConfig: &rest.Config{TLSClientConfig: rest.TLSClientConfig{CAData: []byte("ca")}},
 	}
 
-	msa, ok := obj.(*authv1beta1.ManagedServiceAccount)
-	if !ok {
-		panic("implement me")
-	}
+	_, err := reconciler.Reconcile(ctx, request)
+	assert.NoError(t, err)
+	before := &corev1.Secret{}
+	assert.NoError(t, hub.Get(ctx, request.NamespacedName, before))
+	assert.Equal(t, []byte(token), before.Data[corev1.ServiceAccountTokenKey])
 
-	if f.msa == nil {
-		return apierrors.NewNotFound(schema.GroupResource{
-			Group:    authv1beta1.GroupVersion.Group,
-			Resource: "managedserviceaccounts",
-		}, key.Name)
-	}
-
-	f.msa.DeepCopyInto(msa)
-	return nil
-}
-
-func (f fakeCache) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	panic("implement me")
-}
-
-func (f fakeCache) GetInformer(ctx context.Context, obj client.Object, opts ...cache.InformerGetOption) (cache.Informer, error) {
-	panic("implement me")
-}
-
-func (f fakeCache) Start(ctx context.Context) error {
-	panic("implement me")
-}
-
-func (f fakeCache) WaitForCacheSync(ctx context.Context) bool {
-	panic("implement me")
-}
-
-func (f fakeCache) IndexField(ctx context.Context, obj client.Object, field string, extractValue client.IndexerFunc) error {
-	panic("implement me")
-}
-
-func (f fakeCache) Set(key string, responseBytes []byte) {
-	panic("implement me")
-}
-
-func (f fakeCache) Delete(key string) {
-	panic("implement me")
-}
-
-func (f fakeCache) GetInformerForKind(ctx context.Context, gvk schema.GroupVersionKind, opts ...cache.InformerGetOption) (cache.Informer, error) {
-	panic("implement me")
-}
-
-func (f fakeCache) RemoveInformer(ctx context.Context, obj client.Object) error {
-	panic("implement me")
+	result, err := reconciler.Reconcile(ctx, request)
+	assert.NoError(t, err)
+	assert.Positive(t, result.RequeueAfter)
+	assert.Equal(t, 1, tokenRequests)
+	after := &corev1.Secret{}
+	assert.NoError(t, hub.Get(ctx, request.NamespacedName, after))
+	assert.Equal(t, before, after)
 }
 
 type managedServiceAccountBuilder struct {

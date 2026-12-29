@@ -36,7 +36,9 @@ import (
 var _ reconcile.Reconciler = &TokenReconciler{}
 
 type TokenReconciler struct {
-	cache.Cache
+	// Read both the account and its Secret directly from the hub because a watch
+	// event can trigger reconciliation before the cache reflects both writes.
+	HubReader            client.Reader
 	HubClient            client.Client
 	HubNativeClient      kubernetes.Interface
 	SpokeNativeClient    kubernetes.Interface
@@ -71,7 +73,7 @@ func (r *TokenReconciler) Reconcile(ctx context.Context, request reconcile.Reque
 	logger.Info("Start reconciling")
 	msa := &authv1beta1.ManagedServiceAccount{}
 
-	if err := r.Get(ctx, request.NamespacedName, msa); err != nil {
+	if err := r.HubReader.Get(ctx, request.NamespacedName, msa); err != nil {
 		if !apierrors.IsNotFound(err) {
 			// fail to get managed-serviceaccount, requeue
 			return reconcile.Result{}, errors.Wrapf(err, "fail to get managed serviceaccount")
@@ -196,7 +198,7 @@ func (r *TokenReconciler) sync(ctx context.Context,
 	logger := log.FromContext(ctx)
 	secretExists := true
 	currentTokenSecret := &corev1.Secret{}
-	if err := r.HubClient.Get(ctx, types.NamespacedName{
+	if err := r.HubReader.Get(ctx, types.NamespacedName{
 		Namespace: managed.Namespace,
 		Name:      managed.Name,
 	}, currentTokenSecret); err != nil {
